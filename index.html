@@ -970,7 +970,7 @@ function openDetail(id){
       <dt>Arrangement</dt><dd>${esc(r.arrangement||"Ingen")}</dd>
       <dt>Betalt via</dt><dd>${r.konto==="kontant"?"Kontanter":r.konto==="gjeld"?"Ikke betalt ennå (satt av som gjeld)":"Bankkonto"}</dd>
       ${r.importert?`<dt>Kilde</dt><dd>${esc(r.importert)}</dd>`:""}
-      ${r.bankRef && !r.bankRef.includes("|")?`<dt>Bankens referanse</dt><dd class="num">${esc(r.bankRef)}</dd>`:""}
+      ${(()=>{ const a = r.bankArkivref || (r.bankRef && !r.bankRef.includes("|") ? r.bankRef : ""); return a?`<dt>Bankens referanse</dt><dd class="num">${esc(a)}</dd>`:""; })()}
       ${r.bankTekst && r.bankTekst!==r.beskrivelse?`<dt>Tekst i banken</dt><dd>${esc(r.bankTekst)}</dd>`:""}
       ${r.endringer?.length?`<dt>Endringer</dt><dd>${r.endringer.map(e=>esc(new Date(e.tid).toLocaleDateString("nb-NO")+": "+e.tekst)).join("<br>")}</dd>`:""}
       ${r.notat?`<dt>Notat</dt><dd>${esc(r.notat)}</dd>`:""}
@@ -1325,9 +1325,13 @@ function parseBank(text){
     // Banken gjentar ofte beløpet helt til høyre i teksten. Det tas bort fra beskrivelsen.
     const tekst = raaFull.replace(/\s{2,}-?[\d. ]+,\d{2}\s*$/,"").replace(/\s+/g," ").trim() || "Banktransaksjon";
     const raa = raaFull.replace(/\s+/g," ");
-    let ref = iRef>-1 ? String(r[iRef]??"").trim() : "";
-    if (!ref){ const k=`${dato}|${sg}|${raa}`; sett[k]=(sett[k]||0)+1; ref = k+(sett[k]>1?"|"+sett[k]:""); }
-    tx.push({dato, sg, type: sg>0?"inn":"ut", belop:Math.abs(sg), tekst, raa, ref});
+    // Bankens arkivreferanse er IKKE unik: samme nummer brukes på mange transaksjoner (f.eks. alle gebyrer,
+    // eller alle betalinger sendt samtidig). Derfor lages en nøkkel av arkivref + dato + beløp + tekst,
+    // med et løpenummer når flere linjer er helt like.
+    const arkiv = iRef>-1 ? String(r[iRef]??"").trim() : "";
+    const k=`${arkiv?arkiv+"|":""}${dato}|${sg}|${raa}`; sett[k]=(sett[k]||0)+1;
+    const ref = k+(sett[k]>1?"|"+sett[k]:"");
+    tx.push({dato, sg, type: sg>0?"inn":"ut", belop:Math.abs(sg), tekst, raa, ref, arkiv});
   });
   tx.sort((a,b)=>a.dato.localeCompare(b.dato));
   return {tx, hoppet};
@@ -1385,9 +1389,12 @@ async function startBankImport(file){
   if (!res.tx.length) return toast("Fant ingen transaksjoner i fila.");
   // Sjekk mot det som allerede er ført, så ingenting blir ført to ganger
   const brukt = new Set(), dager = (x,y) => Math.abs((new Date(x)-new Date(y))/864e5);
+  // Eldre importer lagret bare arkivreferansen. Da må også dato og beløp stemme før det regnes som samme transaksjon.
+  const sammeBank = (r,t) => r.bankRef===t.ref ||
+    (!r.bankRef.includes("|") && t.arkiv && r.bankRef===t.arkiv && r.dato===t.dato && Math.abs(signed(r)-t.sg)<0.005);
   const T = res.tx.map(t=>{
-    const fort = S.rows.find(r=>r.bankRef && r.bankRef===t.ref);
-    if (fort) return {...t, status:"fort", match:fort, on:false};
+    const fort = S.rows.find(r=>r.bankRef && !brukt.has(r.id) && sammeBank(r,t));
+    if (fort){ brukt.add(fort.id); return {...t, status:"fort", match:fort, on:false}; }
     const kand = S.rows.filter(r=>!brukt.has(r.id) && !r.bankRef && !r.korrigerer && !r.korrigertAv && (r.konto||"bank")==="bank"
       && Math.abs(signed(r)-t.sg)<0.005 && dager(r.dato,t.dato)<=7).sort((a,b)=>dager(a.dato,t.dato)-dager(b.dato,t.dato))[0];
     const f = bankForslag(t);
@@ -1464,7 +1471,7 @@ async function startBankImport(file){
         if (kat.startsWith("ref|")){ kat=kat.slice(4); type="ut"; belop=-belop; }
         if (kat===DELTAKER_KAT) nyKat=true;
         const row = {nr, aar, dato:t.dato, type, belop, beskrivelse:$("biB"+i).value.trim(), kategori:kat, arrangement:$("biA"+i).value||"",
-          konto:"bank", notat:"", bilag:[], bankRef:t.ref, bankTekst:t.raa, importert:`Bank (${file.name})`, opprettet:now};
+          konto:"bank", notat:"", bilag:[], bankRef:t.ref, bankArkivref:t.arkiv||"", bankTekst:t.raa, importert:`Bank (${file.name})`, opprettet:now};
         // For gebyrer og renter er kontoutskriften selve bilaget. Andre posteringer trenger faktura eller kvittering.
         if (/gebyr|rente/i.test(kat)) row.bilagArkiv = "Kontoutskrift";
         batch.set(db.doc("posteringer/"+id), row);
